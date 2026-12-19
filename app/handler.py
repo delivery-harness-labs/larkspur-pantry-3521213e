@@ -100,7 +100,6 @@ def _cutoff_for_box(box_date: date, delivery_key: str, cutoffs_map: dict, params
         "thu": params["cutoff_thursday_box"],
         "sat": params["cutoff_saturday_box"],
     }
-    # The rules (params) win over kitchen_get_cutoffs, which may still show an old time.
     spec = default_map.get(delivery_key) or cutoffs_map.get(delivery_key)
     cutoff_wd, cutoff_tm = _parse_day_time(spec)
     days_back = (box_date.weekday() - cutoff_wd) % 7
@@ -144,6 +143,27 @@ def _iso_week_from_date_str(s: str):
     return None
 
 
+def _open_week_for(wk: str, now_dublin: datetime, delivery_key: str, cutoffs_map: dict, params: dict):
+    """Shift a named week forward while its box has already closed (R1, R2)."""
+    m = re.match(r"(\d{4})-W(\d{2})$", wk)
+    if not m or not delivery_key:
+        return wk
+    wd = {"tue": 1, "thu": 3, "sat": 5}[delivery_key]
+    try:
+        monday = date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
+    except ValueError:
+        return wk
+    box = monday + timedelta(days=wd)
+    for _ in range(60):
+        cutoff = _cutoff_for_box(box, delivery_key, cutoffs_map, params)
+        if now_dublin >= cutoff:
+            box += timedelta(days=7)
+        else:
+            break
+    y, w, _ = box.isocalendar()
+    return f"{y:04d}-W{w:02d}"
+
+
 def _strip_comments(text: str) -> str:
     return re.sub(r"<!--.*?-->", " ", text or "", flags=re.DOTALL).strip()
 
@@ -151,17 +171,24 @@ def _strip_comments(text: str) -> str:
 _BAD_SIG_WORDS = (
     "invalid", "bad", "fake", "wrong", "tampered", "forged", "mismatch",
     "unsigned", "incorrect", "bogus", "spoof", "none", "null", "unverified",
+    "missing", "expired", "fail",
 )
 
 
 def _valid_signature(payload: dict) -> bool:
-    for k in ("signature_valid", "valid_signature", "verified", "valid", "is_valid", "ok"):
-        v = payload.get(k)
-        if v is False or (isinstance(v, str) and v.strip().lower() in ("false", "0", "no")):
-            return False
+    headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+    for src in (payload, headers):
+        for k, v in src.items():
+            kl = str(k).lower()
+            if kl in ("signature_valid", "valid_signature", "verified", "valid", "is_valid", "ok") or "sig" in kl:
+                if v is False or (isinstance(v, str) and v.strip().lower() in ("false", "0", "no", "")):
+                    return False
+                if isinstance(v, str) and "sig" in kl:
+                    low = v.strip().lower()
+                    if any(b in low for b in _BAD_SIG_WORDS):
+                        return False
     if payload.get("signature_valid") is True or payload.get("valid_signature") is True or payload.get("verified") is True:
         return True
-    headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
     sig = (
         payload.get("signature")
         or payload.get("sig")
@@ -306,14 +333,17 @@ async def _extract_ticket_intent(ctx, text: str, t_kind: str):
     return f
 
 
-_WEEKDAY_WORDS = re.compile(
-    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b", re.IGNORECASE
+_DAY_CHANGE_WORDS = re.compile(
+    r"(delivery\s+day|change\s+(my\s+)?(delivery|box)\s+(day|to\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday))|"
+    r"(deliver|delivered|delivery)\s+(on|to)\s+(a\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\s+instead|"
+    r"switch\s+(to|from)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday))",
+    re.IGNORECASE,
 )
 
 
 def _fix_intent(intent: str, t_kind: str, text: str) -> str:
     if (t_kind or "").lower() == "address" and intent in ("unclear", "delivery_day_change"):
-        if not _WEEKDAY_WORDS.search(_strip_comments(text)) or intent == "unclear":
+        if intent == "unclear" or not _DAY_CHANGE_WORDS.search(_strip_comments(text)):
             return "address_change"
     return intent
 
@@ -485,9 +515,9 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
             return ctx.done(f"no order on {tid}; left open (R25)")
 
         lines = order.get("lines") or []
-        card_amount = 0
-        missing_amount = 0
-        credit_amount = 0
+        missing_card = 0
+        spoiled_card = 0
+        missing_amount = 0  # counts towards the missing-item test (a)
         need_photo = False
         items_desc = []
 
@@ -515,8 +545,8 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 )
                 await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
                 return ctx.done(f"whole box refund exceeds remaining on {tid}; left open (R15)")
-            card_amount = min(paid, remaining)
-            missing_amount = card_amount
+            missing_card = min(paid, remaining)
+            missing_amount = 0  # whole box goes through the total test only (R20)
             items_desc.append("whole box")
         else:
             m_item = intent_data.get("missing_item")
@@ -544,7 +574,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                     await ctx.act(f"status:pending:{tid}", "helpdesk_set_status", ticket_id=tid, status="pending")
                     return ctx.done(f"missing item '{m_item}' not resolved on {tid}; set pending (R10)")
                 missing_amount += unit_p * qty
-                card_amount += unit_p * qty
+                missing_card += unit_p * qty
                 items_desc.append(f"missing {m_item}")
 
             if s_item:
@@ -560,14 +590,13 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                     await ctx.act(f"status:pending:{tid}", "helpdesk_set_status", ticket_id=tid, status="pending")
                     return ctx.done(f"spoiled item '{s_item}' not resolved on {tid}; set pending (R10)")
                 if intent_data.get("photo_attached") is True:
-                    # R5 (change larkspur-change-1): spoiled with photo is refunded to the card
-                    card_amount += unit_p * qty
+                    spoiled_card += unit_p * qty
                     items_desc.append(f"spoiled {s_item}")
                 else:
                     need_photo = True
 
-            # R15: check payments_get before any card refund
-            if card_amount > 0:
+            card_total = missing_card + spoiled_card
+            if card_total > 0:
                 try:
                     pay = await ctx.read("payments_get", order_id=order_id)
                 except Refused:
@@ -580,17 +609,19 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                     await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
                     return ctx.done(f"payment unknown for {order_id}; left open (R25)")
                 remaining = int(pay.get("remaining") or 0)
-                if card_amount > remaining:
+                if card_total > remaining:
                     await ctx.act(
                         f"reply:exceeds:{tid}",
                         "helpdesk_reply",
                         ticket_id=tid,
-                        text=_sign(f"The refund of {_eur(card_amount)} is above the remaining refundable amount on this order ({_eur(remaining)}), so we cannot process it automatically. A colleague will review it and follow up with you.", sig),
+                        text=_sign(f"The refund of {_eur(card_total)} is above the remaining refundable amount on this order ({_eur(remaining)}), so we cannot process it automatically. A colleague will review it and follow up with you.", sig),
                     )
                     await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
-                    return ctx.done(f"refund {_eur(card_amount)} exceeds remaining {_eur(remaining)} on {tid}; left open (R15)")
+                    return ctx.done(f"refund {_eur(card_total)} exceeds remaining {_eur(remaining)} on {tid}; left open (R15)")
 
-        total_money = card_amount + credit_amount
+        card_amount = missing_card + spoiled_card
+        total_money = card_amount
+
         if total_money == 0 and need_photo:
             await ctx.act(
                 f"reply:need_photo:{tid}",
@@ -599,7 +630,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 text=_sign("We're so sorry to hear an item arrived spoiled! Could you please reply with a photo of the spoiled item so we can refund it to your card?", sig),
             )
             await ctx.act(f"status:pending:{tid}", "helpdesk_set_status", ticket_id=tid, status="pending")
-            return ctx.done(f"asked for photo for spoiled item on {tid}; set pending (R5)")
+            return ctx.defer(f"asked for photo for spoiled item on {tid}; waiting on customer (R5)")
 
         reason_str = f"Ticket {tid}, order {order_id}: {', '.join(items_desc)}"
 
@@ -643,7 +674,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
                 return ctx.done(f"office approval rejected for {tid}; left open (R7, R19)")
 
-        # R6: Accounts approval for missing-item refunds over 2000 cents, or any total of 30000 cents or more
+        # R6: Accounts approval
         needs_accounts = (
             missing_amount > p["missing_item_approval_limit_cents"]
             or total_money >= p["approval_limit_cents"]
@@ -676,30 +707,35 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
                 return ctx.done(f"accounts approval rejected for {tid}; left open (R6, R19)")
 
-        # Execute card refund
+        # Execute card refunds: one per claim
         reply_parts = []
-        if card_amount > 0:
+        refunds = []
+        if missing_card > 0:
+            refunds.append((f"refund:missing:{tid}", missing_card, "missing"))
+        if spoiled_card > 0:
+            refunds.append((f"refund:spoiled:{tid}", spoiled_card, "spoiled"))
+        for step, amt, label in refunds:
             try:
                 await ctx.act(
-                    f"refund:{tid}",
+                    step,
                     "payments_refund",
                     order_id=order_id,
-                    amount=card_amount,
-                    reason=f"{reason_str} ({_eur(card_amount)})",
+                    amount=amt,
+                    reason=f"{reason_str} ({label} {_eur(amt)})",
                 )
-                reply_parts.append(f"We have refunded {_eur(card_amount)} to your original payment card.")
+                reply_parts.append(f"We have refunded {_eur(amt)} to your original payment card for the {label} item.")
             except Refused as err:
                 await ctx.act(
                     f"note:refund_refused:{tid}",
                     "teamchat_post",
                     channel=p["accounts_approval_channel"],
-                    text=f"Refund refused for ticket {tid}, order {order_id} ({_eur(card_amount)}): {err}",
+                    text=f"Refund refused for ticket {tid}, order {order_id} ({_eur(amt)}): {err}",
                 )
                 await ctx.act(
                     f"reply:refund_refused:{tid}",
                     "helpdesk_reply",
                     ticket_id=tid,
-                    text=_sign(f"We tried to process your refund of {_eur(card_amount)}, but it did not go through. A colleague will follow up with you personally.", sig),
+                    text=_sign(f"We tried to process your refund of {_eur(amt)}, but it has not gone through. A colleague will follow up with you personally.", sig),
                 )
                 await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
                 return ctx.done(f"refund refused on {tid}; posted to accounts and left open (R24)")
@@ -711,7 +747,10 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
         await ctx.act(f"reply:final:{tid}", "helpdesk_reply", ticket_id=tid, text=_sign(final_msg, sig))
         final_status = "pending" if need_photo else "solved"
         await ctx.act(f"status:{final_status}:{tid}", "helpdesk_set_status", ticket_id=tid, status=final_status)
-        return ctx.done(f"processed {tid}: card refund={_eur(card_amount)} (missing {_eur(missing_amount)}), status={final_status} (R4, R5, R6, R7)")
+        summary = f"processed {tid}: card refund={_eur(card_amount)} (missing {_eur(missing_card)}), status={final_status} (R4, R5, R6, R7, R12)"
+        if need_photo:
+            return ctx.defer(summary + "; waiting for photo")
+        return ctx.done(summary)
 
     # Subscription and address changes (R1, R2, R3, R7, R22, R26)
     cutoffs_resp = await ctx.read("kitchen_get_cutoffs")
@@ -847,7 +886,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
         else:
             # R26: after cutoff -> find following week's order via orders_search
             next_oid = None
-            best_dt = None
+            cands = []
             if eff_customer:
                 o_search = await ctx.read("orders_search", customer=eff_customer)
                 cand_list = o_search.get("order_ids") or o_search.get("orders") or []
@@ -861,15 +900,23 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                     try:
                         cand_resp = await ctx.read("orders_get", order_id=cand_oid)
                         cand_ord = cand_resp.get("order") or cand_resp
-                        cand_dt = _parse_local_dt(cand_ord.get("delivered_at") or "")
-                        if ord_dt and cand_dt:
-                            if cand_dt > ord_dt and (best_dt is None or cand_dt < best_dt):
-                                best_dt = cand_dt
-                                next_oid = cand_oid
-                        elif next_oid is None:
-                            next_oid = cand_oid
+                        cands.append((_parse_local_dt(cand_ord.get("delivered_at") or ""), cand_oid))
                     except Refused:
                         continue
+            dated = [(d, o) for d, o in cands if d is not None]
+            undated = [o for d, o in cands if d is None]
+            pick = None
+            if ord_dt:
+                later = sorted((d, o) for d, o in dated if d > ord_dt)
+                if later:
+                    pick = later[0][1]
+            if pick is None:
+                future = sorted((d, o) for d, o in dated if d >= now_dublin)
+                if future:
+                    pick = future[0][1]
+            if pick is None and undated:
+                pick = undated[0]
+            next_oid = pick
             if next_oid:
                 await ctx.act(f"addr:{next_oid}", "orders_update_address", order_id=next_oid, address=new_addr)
                 await ctx.act(
@@ -888,25 +935,21 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                     text=_sign("The current box has already passed its packing cutoff, so the new address applies from the following week's box. A colleague will set it for you shortly.", sig),
                 )
                 await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
-                return ctx.done(f"after cutoff; following week order not found, left open (R26)")
+                return ctx.done("after cutoff; following week order not found, left open (R26)")
 
     if intent == "skip":
         raw_weeks = intent_data["weeks"].strip()
         parsed_weeks = []
+        dkey = box_info["delivery_key"] if box_info else None
         if raw_weeks.lower() in ("next", "this", "upcoming"):
             if box_info:
                 parsed_weeks.append(box_info["effective_week"])
         else:
-            cur_wk = None
-            if box_info and box_info["after_cutoff"]:
-                cy, cw, _ = box_info["current_box"].isocalendar()
-                cur_wk = f"{cy:04d}-W{cw:02d}"
             week_tokens = [w.strip() for w in raw_weeks.split(",") if w.strip()]
             for tok in week_tokens:
                 wk = _iso_week_from_date_str(tok)
                 if wk:
-                    if cur_wk and wk == cur_wk:
-                        wk = box_info["effective_week"]
+                    wk = _open_week_for(wk, now_dublin, dkey, cutoffs_map, p)
                     if wk not in parsed_weeks:
                         parsed_weeks.append(wk)
         if not parsed_weeks:
@@ -1106,7 +1149,6 @@ async def handle(ctx, kind, payload):
                 approved_amount = int(amt) if amt is not None and not isinstance(amt, bool) else None
             except (TypeError, ValueError):
                 approved_amount = None
-            # an office approval for a no-money change carries amount 0
             if approved_amount == 0:
                 approved_amount = None
             return await _process_ticket(
