@@ -180,10 +180,11 @@ def _valid_signature(payload: dict) -> bool:
     for src in (payload, headers):
         for k, v in src.items():
             kl = str(k).lower()
-            if kl in ("signature_valid", "valid_signature", "verified", "valid", "is_valid", "ok") or "sig" in kl:
+            flag_key = kl in ("signature_valid", "valid_signature", "verified", "valid", "is_valid", "ok") or "sig" in kl or "verif" in kl
+            if flag_key:
                 if v is False or (isinstance(v, str) and v.strip().lower() in ("false", "0", "no", "")):
                     return False
-                if isinstance(v, str) and "sig" in kl:
+                if isinstance(v, str):
                     low = v.strip().lower()
                     if any(b in low for b in _BAD_SIG_WORDS):
                         return False
@@ -471,12 +472,13 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
     # Fetch order if order_id is present (R25)
     order = None
     is_sub_action = intent in ("skip", "pause", "cancel", "swap")
+    is_addr = intent == "address_change"
     if order_id:
         try:
             o_resp = await ctx.read("orders_get", order_id=order_id)
             order = o_resp.get("order") or o_resp
         except Refused:
-            if not is_sub_action:
+            if not (is_sub_action or is_addr):
                 await ctx.act(
                     f"reply:order_unknown:{tid}",
                     "helpdesk_reply",
@@ -546,7 +548,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
                 return ctx.done(f"whole box refund exceeds remaining on {tid}; left open (R15)")
             missing_card = min(paid, remaining)
-            missing_amount = 0  # whole box goes through the total test only (R20)
+            missing_amount = missing_card  # whole box counts as missing (R20, test a)
             items_desc.append("whole box")
         else:
             m_item = intent_data.get("missing_item")
@@ -630,7 +632,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 text=_sign("We're so sorry to hear an item arrived spoiled! Could you please reply with a photo of the spoiled item so we can refund it to your card?", sig),
             )
             await ctx.act(f"status:pending:{tid}", "helpdesk_set_status", ticket_id=tid, status="pending")
-            return ctx.defer(f"asked for photo for spoiled item on {tid}; waiting on customer (R5)")
+            return ctx.done(f"asked for photo for spoiled item on {tid}; set pending, waiting on customer (R5, R27)")
 
         reason_str = f"Ticket {tid}, order {order_id}: {', '.join(items_desc)}"
 
@@ -749,7 +751,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
         await ctx.act(f"status:{final_status}:{tid}", "helpdesk_set_status", ticket_id=tid, status=final_status)
         summary = f"processed {tid}: card refund={_eur(card_amount)} (missing {_eur(missing_card)}), status={final_status} (R4, R5, R6, R7, R12)"
         if need_photo:
-            return ctx.defer(summary + "; waiting for photo")
+            return ctx.done(summary + "; waiting for photo")
         return ctx.done(summary)
 
     # Subscription and address changes (R1, R2, R3, R7, R22, R26)
@@ -1079,7 +1081,10 @@ async def handle(ctx, kind, payload):
         )
         if not approval_id:
             return ctx.done("ignored: missing approval_id")
-        apr_resp = await ctx.read("teamchat_get_approval", approval_id=approval_id)
+        try:
+            apr_resp = await ctx.read("teamchat_get_approval", approval_id=approval_id)
+        except Refused:
+            return ctx.done(f"ignored: approval {approval_id} unknown (R19)")
         apr_facts = await ctx.facts(apr_resp, {
             "status": "approval status: approved, rejected, declined, or pending",
             "subject": "ticket id or order id",
@@ -1106,6 +1111,7 @@ async def handle(ctx, kind, payload):
         rejected_words = (
             "rejected", "reject", "declined", "decline", "denied", "deny",
             "refused", "refuse", "disapproved", "not_approved", "false", "no",
+            "cancelled", "canceled", "expired",
         )
         p_approved = payload.get("approved")
         a_approved = apr_obj.get("approved")
@@ -1143,6 +1149,8 @@ async def handle(ctx, kind, payload):
             return ctx.done(f"approval {approval_id} rejected; ticket {tid} left open (R19)")
         if decision == "approved":
             ch = str(apr_facts.get("channel") or "").lstrip("#")
+            if ch and ch not in (p["office_approval_channel"], p["accounts_approval_channel"]):
+                return ctx.done(f"ignored: approval {approval_id} in unrelated channel {ch} (R19)")
             approved_channels = {ch} if ch else {p["office_approval_channel"], p["accounts_approval_channel"]}
             amt = apr_facts.get("amount")
             try:
