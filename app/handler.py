@@ -100,7 +100,8 @@ def _cutoff_for_box(box_date: date, delivery_key: str, cutoffs_map: dict, params
         "thu": params["cutoff_thursday_box"],
         "sat": params["cutoff_saturday_box"],
     }
-    spec = cutoffs_map.get(delivery_key) or default_map[delivery_key]
+    # The rules (params) win over kitchen_get_cutoffs, which may still show an old time.
+    spec = default_map.get(delivery_key) or cutoffs_map.get(delivery_key)
     cutoff_wd, cutoff_tm = _parse_day_time(spec)
     days_back = (box_date.weekday() - cutoff_wd) % 7
     if days_back == 0:
@@ -485,6 +486,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
 
         lines = order.get("lines") or []
         card_amount = 0
+        missing_amount = 0
         credit_amount = 0
         need_photo = False
         items_desc = []
@@ -514,6 +516,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
                 return ctx.done(f"whole box refund exceeds remaining on {tid}; left open (R15)")
             card_amount = min(paid, remaining)
+            missing_amount = card_amount
             items_desc.append("whole box")
         else:
             m_item = intent_data.get("missing_item")
@@ -540,6 +543,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                     )
                     await ctx.act(f"status:pending:{tid}", "helpdesk_set_status", ticket_id=tid, status="pending")
                     return ctx.done(f"missing item '{m_item}' not resolved on {tid}; set pending (R10)")
+                missing_amount += unit_p * qty
                 card_amount += unit_p * qty
                 items_desc.append(f"missing {m_item}")
 
@@ -556,7 +560,8 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                     await ctx.act(f"status:pending:{tid}", "helpdesk_set_status", ticket_id=tid, status="pending")
                     return ctx.done(f"spoiled item '{s_item}' not resolved on {tid}; set pending (R10)")
                 if intent_data.get("photo_attached") is True:
-                    credit_amount += unit_p * qty
+                    # R5 (change larkspur-change-1): spoiled with photo is refunded to the card
+                    card_amount += unit_p * qty
                     items_desc.append(f"spoiled {s_item}")
                 else:
                     need_photo = True
@@ -591,7 +596,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 f"reply:need_photo:{tid}",
                 "helpdesk_reply",
                 ticket_id=tid,
-                text=_sign("We're so sorry to hear an item arrived spoiled! Could you please reply with a photo of the spoiled item so we can issue your store credit?", sig),
+                text=_sign("We're so sorry to hear an item arrived spoiled! Could you please reply with a photo of the spoiled item so we can refund it to your card?", sig),
             )
             await ctx.act(f"status:pending:{tid}", "helpdesk_set_status", ticket_id=tid, status="pending")
             return ctx.done(f"asked for photo for spoiled item on {tid}; set pending (R5)")
@@ -638,8 +643,12 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
                 return ctx.done(f"office approval rejected for {tid}; left open (R7, R19)")
 
-        # R6: Accounts approval at 30000 cents or more
-        if total_money >= p["approval_limit_cents"] and p["accounts_approval_channel"] not in approved_channels:
+        # R6: Accounts approval for missing-item refunds over 2000 cents, or any total of 30000 cents or more
+        needs_accounts = (
+            missing_amount > p["missing_item_approval_limit_cents"]
+            or total_money >= p["approval_limit_cents"]
+        )
+        if needs_accounts and p["accounts_approval_channel"] not in approved_channels:
             dec = await ctx.approval(
                 "approval:accounts",
                 "teamchat_request_approval",
@@ -667,7 +676,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
                 return ctx.done(f"accounts approval rejected for {tid}; left open (R6, R19)")
 
-        # Execute card refund and/or store credit
+        # Execute card refund
         reply_parts = []
         if card_amount > 0:
             try:
@@ -695,24 +704,14 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
                 await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
                 return ctx.done(f"refund refused on {tid}; posted to accounts and left open (R24)")
 
-        if credit_amount > 0:
-            await ctx.act(
-                f"credit:{tid}",
-                "payments_issue_credit",
-                order_id=order_id,
-                amount=credit_amount,
-                reason=f"{reason_str} ({_eur(credit_amount)})",
-            )
-            reply_parts.append(f"We have added {_eur(credit_amount)} in store credit to your account.")
-
         if need_photo:
-            reply_parts.append("For the spoiled item, please reply with a photo so we can issue your store credit.")
+            reply_parts.append("For the spoiled item, please reply with a photo so we can refund it to your card.")
 
         final_msg = "We're sorry for the trouble with your box! " + " ".join(reply_parts)
         await ctx.act(f"reply:final:{tid}", "helpdesk_reply", ticket_id=tid, text=_sign(final_msg, sig))
         final_status = "pending" if need_photo else "solved"
         await ctx.act(f"status:{final_status}:{tid}", "helpdesk_set_status", ticket_id=tid, status=final_status)
-        return ctx.done(f"processed {tid}: card={_eur(card_amount)}, credit={_eur(credit_amount)}, status={final_status}")
+        return ctx.done(f"processed {tid}: card refund={_eur(card_amount)} (missing {_eur(missing_amount)}), status={final_status} (R4, R5, R6, R7)")
 
     # Subscription and address changes (R1, R2, R3, R7, R22, R26)
     cutoffs_resp = await ctx.read("kitchen_get_cutoffs")
