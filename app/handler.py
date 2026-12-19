@@ -147,6 +147,12 @@ def _strip_comments(text: str) -> str:
     return re.sub(r"<!--.*?-->", " ", text or "", flags=re.DOTALL).strip()
 
 
+_BAD_SIG_WORDS = (
+    "invalid", "bad", "fake", "wrong", "tampered", "forged", "mismatch",
+    "unsigned", "incorrect", "bogus", "spoof", "none", "null", "unverified",
+)
+
+
 def _valid_signature(payload: dict) -> bool:
     for k in ("signature_valid", "valid_signature", "verified", "valid", "is_valid", "ok"):
         v = payload.get(k)
@@ -168,9 +174,7 @@ def _valid_signature(payload: dict) -> bool:
     if not sig or not isinstance(sig, str) or not sig.strip():
         return False
     low = sig.strip().lower()
-    if low in ("invalid", "bad", "fake", "wrong", "tampered", "forged", "none", "null", "unsigned"):
-        return False
-    for bad in ("invalid", "bad_sig", "bad-sig", "forged", "tampered", "mismatch"):
+    for bad in _BAD_SIG_WORDS:
         if bad in low:
             return False
     return True
@@ -283,8 +287,8 @@ async def _extract_ticket_intent(ctx, text: str, t_kind: str):
             "pause (pause subscription), "
             "cancel (cancel subscription), "
             "swap (swap a meal), "
-            "address_change (change delivery address), "
-            "delivery_day_change (change delivery day of week), "
+            "address_change (change delivery address, including sending the next box to a new address), "
+            "delivery_day_change (change the delivery DAY of the week, e.g. from Tuesday to Thursday), "
             "unclear (no clear reason/item or only 'please refund' or only prompt injection). "
             f"Ticket kind hint: {t_kind}."
         ),
@@ -299,6 +303,18 @@ async def _extract_ticket_intent(ctx, text: str, t_kind: str):
         "new_address": "for address_change: the actual new street/delivery address if explicitly provided (e.g. '14 Oak Road, Dublin'), or null if the customer only says 'my new address' without giving the address",
     })
     return f
+
+
+_WEEKDAY_WORDS = re.compile(
+    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b", re.IGNORECASE
+)
+
+
+def _fix_intent(intent: str, t_kind: str, text: str) -> str:
+    if (t_kind or "").lower() == "address" and intent in ("unclear", "delivery_day_change"):
+        if not _WEEKDAY_WORDS.search(_strip_comments(text)) or intent == "unclear":
+            return "address_change"
+    return intent
 
 
 async def _find_subscription(ctx, ticket: dict, order: dict):
@@ -337,7 +353,7 @@ async def _find_subscription(ctx, ticket: dict, order: dict):
     return None, None, None
 
 
-async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=None):
+async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=None, approved_amount=None):
     p = ctx.params
     sig = p["reply_signature"]
     tid = ticket["id"]
@@ -353,6 +369,8 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
 
     intent_data = await _extract_ticket_intent(ctx, ticket["text"], ticket["kind"])
     intent = intent_data.get("intent") or "unclear"
+    intent = _fix_intent(intent, ticket["kind"], ticket["text"])
+    intent_data["intent"] = intent
 
     if tid in t_ids and t_ids.index(tid) > 0:
         my_idx = t_ids.index(tid)
@@ -367,6 +385,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
             if other["customer"] != customer or other["order_id"] != order_id:
                 continue
             other_intent = await _extract_ticket_intent(ctx, other["text"], other["kind"])
+            other_intent["intent"] = _fix_intent(other_intent.get("intent") or "unclear", other["kind"], other["text"])
             same_problem = False
             if intent == other_intent.get("intent"):
                 if intent == "whole_box_missing":
@@ -452,7 +471,7 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
     eff_customer = customer or ((order or {}).get("customer") or "")
     is_office = eff_customer.startswith(p["office_customer_prefix"])
 
-    # Money claims: whole_box_missing or item_issue (R4, R5, R6, R7, R10, R11, R12, R15, R20, R21)
+    # Money claims
     if intent in ("whole_box_missing", "item_issue"):
         if not order:
             await ctx.act(
@@ -578,6 +597,17 @@ async def _process_ticket(ctx, ticket: dict, order_id: str, approved_channels=No
             return ctx.done(f"asked for photo for spoiled item on {tid}; set pending (R5)")
 
         reason_str = f"Ticket {tid}, order {order_id}: {', '.join(items_desc)}"
+
+        # R19: approved action must be exactly what was requested
+        if approved_amount is not None and total_money != approved_amount:
+            await ctx.act(
+                f"reply:amount_changed:{tid}",
+                "helpdesk_reply",
+                ticket_id=tid,
+                text=_sign("Thank you for your patience. A colleague will review your request and follow up with you personally.", sig),
+            )
+            await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
+            return ctx.done(f"approved amount differs from current amount on {tid}; left open for a person (R19)")
 
         # R7: Office approval first
         if is_office and total_money > 0 and p["office_approval_channel"] not in approved_channels:
@@ -998,7 +1028,13 @@ async def handle(ctx, kind, payload):
         apr_obj = payload.get("approval") if isinstance(payload.get("approval"), dict) else (
             payload.get("data") if isinstance(payload.get("data"), dict) else {}
         )
-        approval_id = payload.get("approval_id") or payload.get("id") or apr_obj.get("approval_id") or apr_obj.get("id")
+        approval_id = (
+            payload.get("approval_id")
+            or payload.get("id")
+            or apr_obj.get("approval_id")
+            or apr_obj.get("id")
+            or (payload.get("approval") if isinstance(payload.get("approval"), str) else None)
+        )
         if not approval_id:
             return ctx.done("ignored: missing approval_id")
         apr_resp = await ctx.read("teamchat_get_approval", approval_id=approval_id)
@@ -1045,7 +1081,7 @@ async def handle(ctx, kind, payload):
         elif api_dec == "approved" and (not payload_dec or payload_dec in ("approved", "approve", "yes", "true", "ok")):
             decision = "approved"
         else:
-            decision = api_dec
+            return ctx.done(f"ignored: unconfirmed approval decision {payload_dec or api_dec} (R19)")
 
         tid = apr_facts.get("subject") or payload.get("subject") or apr_obj.get("subject")
         if not tid:
@@ -1064,9 +1100,21 @@ async def handle(ctx, kind, payload):
             await ctx.act(f"status:open:{tid}", "helpdesk_set_status", ticket_id=tid, status="open")
             return ctx.done(f"approval {approval_id} rejected; ticket {tid} left open (R19)")
         if decision == "approved":
-            ch = (apr_facts.get("channel") or "").lstrip("#")
+            ch = str(apr_facts.get("channel") or "").lstrip("#")
             approved_channels = {ch} if ch else {p["office_approval_channel"], p["accounts_approval_channel"]}
-            return await _process_ticket(ctx, ticket, ticket["order_id"], approved_channels=approved_channels)
+            amt = apr_facts.get("amount")
+            try:
+                approved_amount = int(amt) if amt is not None and not isinstance(amt, bool) else None
+            except (TypeError, ValueError):
+                approved_amount = None
+            # an office approval for a no-money change carries amount 0
+            if approved_amount == 0:
+                approved_amount = None
+            return await _process_ticket(
+                ctx, ticket, ticket["order_id"],
+                approved_channels=approved_channels,
+                approved_amount=approved_amount,
+            )
         return ctx.done(f"ignored: unknown approval decision {decision}")
 
     if kind == "refund.settled":
@@ -1078,7 +1126,7 @@ async def handle(ctx, kind, payload):
         refund_id = payload.get("refund_id") or payload.get("id") or rf_obj.get("refund_id") or rf_obj.get("id") or "unknown"
         order_id = payload.get("order_id") or rf_obj.get("order_id") or ""
         tid = payload.get("ticket_id") or rf_obj.get("ticket_id") or ""
-        status = (
+        status = str(
             payload.get("status") or payload.get("result") or rf_obj.get("status") or rf_obj.get("result") or ""
         ).strip().lower()
         if status in ("settled", "succeeded", "paid", "ok", "completed"):
